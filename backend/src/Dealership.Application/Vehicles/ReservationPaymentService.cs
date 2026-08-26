@@ -102,7 +102,7 @@ public sealed class ReservationPaymentService(IReservationDepositRequestStore re
 
         if (notice.Paid)
         {
-            await RecordPaymentAsync(notice.BillId, notice.PaidAmountSen, cancellationToken);
+            await RecordPaymentAsync(notice.BillId, notice.PaidAmountSen, notice.PaidAt, cancellationToken);
         }
 
         return true;
@@ -122,13 +122,14 @@ public sealed class ReservationPaymentService(IReservationDepositRequestStore re
 
         if (notice.Paid)
         {
-            await RecordPaymentAsync(notice.BillId, notice.PaidAmountSen, cancellationToken);
+            await RecordPaymentAsync(notice.BillId, notice.PaidAmountSen, notice.PaidAt, cancellationToken);
         }
 
         return await StatusAsync(payment.RequestId, cancellationToken);
     }
 
-    private async Task RecordPaymentAsync(string billId, int? paidAmountSen, CancellationToken cancellationToken)
+    private async Task RecordPaymentAsync(string billId, int? paidAmountSen, DateTimeOffset? paidAt,
+        CancellationToken cancellationToken)
     {
         var payment = await payments.FindByBillAsync(billId, cancellationToken);
         // The gateway repeats callbacks, so a bill that is no longer pending is ignored.
@@ -142,7 +143,7 @@ public sealed class ReservationPaymentService(IReservationDepositRequestStore re
         // Only the exact amount confirms the reservation. Any other amount is recorded unreserved for the unmatched refund.
         if (paidAmount == payment.AmountSen)
         {
-            var confirmation = await deposits.ConfirmPaidAsync(payment.RequestId, cancellationToken);
+            var confirmation = await deposits.ConfirmPaidAsync(payment.RequestId, paidAt, cancellationToken);
             reserved = confirmation.Status == ReservationStatus.Succeeded;
         }
 
