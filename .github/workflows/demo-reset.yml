@@ -82,6 +82,8 @@ jobs:
           # The seed tool requires a .env file; the variables above take precedence over it.
           touch .env
           dotnet tool restore
+          # dotnet ef does not restore packages itself, and a fresh runner has none.
+          dotnet restore backend/src/Dealership.Api
           dotnet ef database update --project backend/src/Dealership.Infrastructure --startup-project backend/src/Dealership.Api
           dotnet run --project backend/tools/DevelopmentFixtures --configuration Release -- seed
 
