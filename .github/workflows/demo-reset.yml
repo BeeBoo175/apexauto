@@ -9,8 +9,8 @@ name: Demo reset
 
 on:
   schedule:
-    # Midnight Malaysia time.
-    - cron: "0 16 * * *"
+    # 00:17 Malaysia time. GitHub delays or drops scheduled runs more often at the start of an hour.
+    - cron: "17 16 * * *"
   workflow_dispatch:
 
 permissions:
