@@ -1,0 +1,156 @@
+# Replaces the hosted demo with a freshly seeded one. Visitor changes are discarded.
+# The database build runs in this job only; the seed tool never connects to the hosted database.
+#
+# Secrets: DEMO_DATABASE_URL (database owner, direct host, sslmode=require), DEMO_STORAGE_ACCESS_KEY and
+# DEMO_STORAGE_SECRET_KEY (limited to a bucket that holds only this demo: other objects are deleted).
+# Variables: DEMO_POSTGRES_MAJOR, DEMO_RUNTIME_ROLE, DEMO_STORAGE_ENDPOINT, DEMO_STORAGE_REGION,
+# DEMO_STORAGE_BUCKET, DEMO_API_URL, and DEMO_RESET_ENABLED=true to turn the schedule on.
+name: Demo reset
+
+on:
+  schedule:
+    # 04:00 Malaysia time.
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-reset
+  cancel-in-progress: false
+
+jobs:
+  reset:
+    # The schedule stays idle until the repository variable is set; a manual run is always deliberate.
+    if: github.event_name == 'workflow_dispatch' || vars.DEMO_RESET_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      database:
+        image: postgres:${{ vars.DEMO_POSTGRES_MAJOR }}-alpine
+        env:
+          POSTGRES_DB: apexauto_demo_build
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: build-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-retries 20
+      storage:
+        image: adobe/s3mock:5.0.0
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: apexauto-build
+        ports:
+          - 9090:9090
+
+    env:
+      PG_IMAGE: postgres:${{ vars.DEMO_POSTGRES_MAJOR }}-alpine
+      # Settings for the seed build. They name only the containers above.
+      DOTNET_ENVIRONMENT: Development
+      ASPNETCORE_ENVIRONMENT: Development
+      POSTGRES_DB: apexauto_demo_build
+      ConnectionStrings__DefaultConnection: Host=127.0.0.1;Port=5432;Database=apexauto_demo_build;Username=postgres;Password=build-only
+      JwtSettings__Secret: build-only-secret-that-signs-nothing-hosted
+      APP_BASE_URL: http://localhost:3000
+      AllowedHosts: localhost
+      AWS__ServiceURL: http://127.0.0.1:9090
+      AWS__AccessKey: build-only
+      AWS__SecretKey: build-only
+      AWS__BucketName: apexauto-build
+      AWS__Region: us-east-1
+      AWS__ForcePathStyle: "true"
+
+    steps:
+      # Scheduled runs use the default branch, which is also the branch Render and Vercel deploy.
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            backend/src/Dealership.Infrastructure/Development/Media/*.jpg
+            backend/src/Dealership.Infrastructure/Development/Media/*.png
+          key: demo-media-${{ hashFiles('backend/src/Dealership.Infrastructure/Development/Media/attribution.json') }}
+
+      - name: Prepare seed photos
+        shell: pwsh
+        run: ./backend/tools/DemoReset/Restore-DemoMedia.ps1
+
+      - name: Build seeded database
+        run: |
+          # The seed tool requires a .env file; the variables above take precedence over it.
+          touch .env
+          dotnet tool restore
+          dotnet ef database update --project backend/src/Dealership.Infrastructure --startup-project backend/src/Dealership.Api
+          dotnet run --project backend/tools/DevelopmentFixtures --configuration Release -- seed
+
+      - name: Export database
+        run: |
+          docker run --rm --network host -e PGPASSWORD=build-only "$PG_IMAGE" \
+            pg_dump -h 127.0.0.1 -U postgres -d apexauto_demo_build --no-owner --no-acl > "$RUNNER_TEMP/demo.sql"
+
+      - name: Build swap script
+        shell: pwsh
+        env:
+          RUNTIME_ROLE: ${{ vars.DEMO_RUNTIME_ROLE }}
+        run: >-
+          ./backend/tools/DemoReset/New-DemoSwapScript.ps1 -DumpPath "$env:RUNNER_TEMP/demo.sql"
+          -OutputPath "$env:RUNNER_TEMP/swap.sql" -RuntimeRole $env:RUNTIME_ROLE
+
+      # New photos go up before the swap and old ones are removed after it, so the live database never lacks a photo.
+      - name: Copy new photos
+        env:
+          RCLONE_ACCESS_KEY: ${{ secrets.DEMO_STORAGE_ACCESS_KEY }}
+          RCLONE_SECRET_KEY: ${{ secrets.DEMO_STORAGE_SECRET_KEY }}
+          RCLONE_ENDPOINT: ${{ vars.DEMO_STORAGE_ENDPOINT }}
+          RCLONE_REGION: ${{ vars.DEMO_STORAGE_REGION }}
+          BUCKET: ${{ vars.DEMO_STORAGE_BUCKET }}
+        run: |
+          cat > "$RUNNER_TEMP/rclone.env" <<EOF
+          RCLONE_CONFIG_BUILD_TYPE=s3
+          RCLONE_CONFIG_BUILD_PROVIDER=Other
+          RCLONE_CONFIG_BUILD_ENDPOINT=http://127.0.0.1:9090
+          RCLONE_CONFIG_BUILD_ACCESS_KEY_ID=build-only
+          RCLONE_CONFIG_BUILD_SECRET_ACCESS_KEY=build-only
+          RCLONE_CONFIG_BUILD_FORCE_PATH_STYLE=true
+          RCLONE_CONFIG_DEMO_TYPE=s3
+          RCLONE_CONFIG_DEMO_PROVIDER=Other
+          RCLONE_CONFIG_DEMO_ENDPOINT=$RCLONE_ENDPOINT
+          RCLONE_CONFIG_DEMO_REGION=$RCLONE_REGION
+          RCLONE_CONFIG_DEMO_ACCESS_KEY_ID=$RCLONE_ACCESS_KEY
+          RCLONE_CONFIG_DEMO_SECRET_ACCESS_KEY=$RCLONE_SECRET_KEY
+          RCLONE_CONFIG_DEMO_FORCE_PATH_STYLE=true
+          EOF
+          docker run --rm --network host --env-file "$RUNNER_TEMP/rclone.env" rclone/rclone:1 \
+            copy build:apexauto-build "demo:$BUCKET" --checksum --metadata --s3-no-check-bucket
+
+      - name: Replace hosted database
+        env:
+          DEMO_DATABASE_URL: ${{ secrets.DEMO_DATABASE_URL }}
+        run: |
+          docker run --rm -e DEMO_DATABASE_URL -v "$RUNNER_TEMP:/work:ro" "$PG_IMAGE" \
+            sh -c 'psql "$DEMO_DATABASE_URL" --quiet --single-transaction -v ON_ERROR_STOP=1 -f /work/swap.sql > /dev/null'
+
+      - name: Check the live demo
+        shell: pwsh
+        env:
+          API_URL: ${{ vars.DEMO_API_URL }}
+        run: ./backend/tools/DemoReset/Test-DemoSnapshot.ps1 -ApiBaseUrl $env:API_URL
+
+      - name: Remove leftover photos
+        env:
+          BUCKET: ${{ vars.DEMO_STORAGE_BUCKET }}
+        run: |
+          docker run --rm --network host --env-file "$RUNNER_TEMP/rclone.env" rclone/rclone:1 \
+            sync build:apexauto-build "demo:$BUCKET" --checksum --metadata --s3-no-check-bucket
+
+      - name: Remove local credentials and exports
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rclone.env" "$RUNNER_TEMP/demo.sql" "$RUNNER_TEMP/swap.sql"
