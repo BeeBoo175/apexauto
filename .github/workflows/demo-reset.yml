@@ -9,8 +9,8 @@ name: Demo reset
 
 on:
   schedule:
-    # 04:00 Malaysia time.
-    - cron: "0 20 * * *"
+    # Midnight Malaysia time.
+    - cron: "0 16 * * *"
   workflow_dispatch:
 
 permissions:
