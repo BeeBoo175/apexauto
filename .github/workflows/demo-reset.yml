@@ -72,14 +72,8 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - uses: actions/cache@v4
-        with:
-          path: |
-            backend/src/Dealership.Infrastructure/Development/Media/*.jpg
-            backend/src/Dealership.Infrastructure/Development/Media/*.png
-          key: demo-media-${{ hashFiles('backend/src/Dealership.Infrastructure/Development/Media/attribution.json') }}
-
-      - name: Prepare seed photos
+      # The photos are versioned because Wikimedia re-encodes thumbnails; this checks them against attribution.json.
+      - name: Verify seed photos
         shell: pwsh
         run: ./backend/tools/DemoReset/Restore-DemoMedia.ps1
 
